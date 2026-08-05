@@ -1,0 +1,924 @@
+import os
+import io
+import json
+import hashlib
+import math
+import time
+import urllib.request
+import urllib.error
+
+import numpy as np
+import torch
+import yaml
+import requests
+from PIL import Image, ImageOps, ImageSequence
+
+import folder_paths
+from comfy.cli_args import args
+
+
+MIME_TYPES = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
+
+HOSTS = {
+    "0x0.st": {
+        "url": "https://0x0.st",
+        "expiry": {
+            "1h": "1", "12h": "12", "24h": "24", "72h": "72",
+        },
+    },
+    "uguu.se": {
+        "url": "https://uguu.se/upload?output=json",
+        "expiry": None,
+    },
+    "litterbox.catbox.moe": {
+        "url": "https://litterbox.catbox.moe/resources/internals/api.php",
+        "expiry": {
+            "1h": "1h", "12h": "12h", "24h": "24h", "72h": "72h",
+        },
+    },
+}
+
+
+RETRY_DELAY = 2
+
+
+class ImageUpload:
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "host": (list(HOSTS.keys()), {"default": "0x0.st"}),
+                "file_name": ("STRING", {
+                    "default": "comfyui_image",
+                    "multiline": False,
+                }),
+                "image_format": (["png", "jpg", "jpeg", "webp", "gif"], {
+                    "default": "png",
+                }),
+                "expiry_time": (["1h", "12h", "24h", "72h"], {
+                    "default": "24h",
+                }),
+                "retry": ("INT", {
+                    "default": 2,
+                    "min": 0,
+                    "max": 5,
+                    "step": 1,
+                }),
+                "fallback_host": (FALLBACK_HOSTS_HOST, {"default": "None"}),
+                "enable_upload": ("BOOLEAN", {
+                    "default": True,
+                    "label_on": "上传",
+                    "label_off": "禁用",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "BOOLEAN")
+    RETURN_NAMES = ("url", "status", "success")
+    FUNCTION = "upload"
+    CATEGORY = "ABC/image"
+    DESCRIPTION = "上传图片到 0x0.st / uguu.se / litterbox.catbox.moe (临时文件托管，支持重试和回退)"
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, host, expiry_time):
+        host_cfg = HOSTS[host]
+        if host_cfg["expiry"] is not None and expiry_time not in host_cfg["expiry"]:
+            return f"不支持的过期时间 '{expiry_time}'"
+        return True
+
+    def tensor_to_pil(self, image_tensor):
+        img = image_tensor[0].cpu().numpy()
+        img = (img * 255).astype(np.uint8)
+        return Image.fromarray(img)
+
+    def _encode_image(self, image, image_format):
+        pil_image = self.tensor_to_pil(image)
+        buf = io.BytesIO()
+        save_format = image_format if image_format != "jpg" else "jpeg"
+        if save_format == "gif":
+            pil_image.save(buf, format="GIF", save_all=True)
+        elif save_format in ("jpg", "jpeg"):
+            if pil_image.mode in ("RGBA", "P"):
+                pil_image = pil_image.convert("RGB")
+            pil_image.save(buf, format="JPEG", quality=95)
+        elif save_format == "webp":
+            pil_image.save(buf, format="WEBP", quality=95)
+        else:
+            pil_image.save(buf, format=save_format.upper())
+        return buf.getvalue()
+
+    def _upload_0x0(self, file_bytes, full_filename, expiry_hours):
+        host_cfg = HOSTS["0x0.st"]
+        try:
+            data = {"expires": expiry_hours}
+            files = {"file": (full_filename, file_bytes, "application/octet-stream")}
+
+            print(f"[ImageUpload] POST {host_cfg['url']} file={full_filename} expires={expiry_hours} size={len(file_bytes)}")
+
+            response = requests.post(host_cfg["url"], files=files, data=data, timeout=120)
+
+            print(f"[ImageUpload] response status={response.status_code} body={response.text[:500]}")
+
+            if response.status_code == 200:
+                url = response.text.strip()
+                if url.startswith("http"):
+                    return True, url
+                else:
+                    return False, f"0x0.st 返回异常内容：{url[:200]}"
+            else:
+                return False, f"0x0.st 请求失败 HTTP {response.status_code}：{response.text[:300]}"
+
+        except requests.exceptions.Timeout:
+            return False, "请求 0x0.st 超时"
+        except requests.exceptions.ConnectionError:
+            return False, "无法连接 0x0.st"
+        except Exception as e:
+            return False, f"上传 0x0.st 错误：{e}"
+
+    def _upload_uguu(self, file_bytes, full_filename):
+        host_cfg = HOSTS["uguu.se"]
+        try:
+            files = {"files[]": (full_filename, file_bytes, "application/octet-stream")}
+
+            print(f"[ImageUpload] POST {host_cfg['url']} file={full_filename} size={len(file_bytes)}")
+
+            response = requests.post(host_cfg["url"], files=files, timeout=120)
+
+            print(f"[ImageUpload] response status={response.status_code} body={response.text[:500]}")
+
+            if response.status_code == 200:
+                try:
+                    data = response.json()
+                    url = data.get("files", [{}])[0].get("url", "") if data.get("files") else data.get("url", "")
+                    if not url and data.get("success"):
+                        files_list = data.get("files", [])
+                        if files_list:
+                            url = files_list[0].get("url", "")
+                    if url and url.startswith("http"):
+                        return True, url
+                    return False, f"uguu.se JSON 中未找到 URL：{response.text[:300]}"
+                except (json.JSONDecodeError, KeyError, IndexError) as e:
+                    text = response.text.strip()
+                    if text.startswith("http"):
+                        return True, text
+                    return False, f"uguu.se 返回非JSON：{text[:300]}"
+            else:
+                return False, f"uguu.se 请求失败 HTTP {response.status_code}：{response.text[:300]}"
+
+        except requests.exceptions.Timeout:
+            return False, "请求 uguu.se 超时"
+        except requests.exceptions.ConnectionError:
+            return False, "无法连接 uguu.se"
+        except Exception as e:
+            return False, f"上传 uguu.se 错误：{e}"
+
+    def _upload_litterbox(self, file_bytes, full_filename, expiry_time):
+        host_cfg = HOSTS["litterbox.catbox.moe"]
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Origin": "https://litterbox.catbox.moe",
+            "Referer": "https://litterbox.catbox.moe/",
+        }
+
+        try:
+            print(f"[ImageUpload] POST {host_cfg['url']} file={full_filename} time={expiry_time} size={len(file_bytes)}")
+
+            response = requests.post(
+                host_cfg["url"],
+                files={"fileToUpload": (full_filename, file_bytes, "application/octet-stream")},
+                data={"reqtype": "fileupload", "time": expiry_time},
+                headers=headers,
+                timeout=120,
+            )
+
+            print(f"[ImageUpload] response status={response.status_code} body={response.text[:500]}")
+
+            if response.status_code == 500:
+                print("[ImageUpload] HTTP 500, retrying with urllib...")
+                retry = self._upload_litterbox_urllib(file_bytes, full_filename, expiry_time, headers)
+                if retry is not None:
+                    return retry
+
+            if response.status_code == 200:
+                url = response.text.strip()
+                if url.startswith("http"):
+                    return True, url
+                else:
+                    return False, f"litterbox 返回异常内容：{url[:200]}"
+            else:
+                return False, f"litterbox 请求失败 HTTP {response.status_code}：{response.text[:300]}"
+
+        except requests.exceptions.Timeout:
+            return False, "请求 litterbox 超时"
+        except requests.exceptions.ConnectionError:
+            return False, "无法连接 litterbox"
+        except Exception as e:
+            return False, f"上传 litterbox 错误：{e}"
+
+    def _upload_litterbox_urllib(self, file_bytes, full_filename, expiry_time, headers):
+        import uuid
+        host_cfg = HOSTS["litterbox.catbox.moe"]
+        boundary = uuid.uuid4().hex
+
+        body = b''
+        for name, value in [("reqtype", "fileupload"), ("time", expiry_time)]:
+            body += f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+
+        body += f'--{boundary}\r\nContent-Disposition: form-data; name="fileToUpload"; filename="{full_filename}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
+        body += file_bytes
+        body += f'\r\n--{boundary}--\r\n'.encode()
+
+        print(f"[ImageUpload] urllib retry boundary={boundary[:16]}... len={len(body)}")
+
+        try:
+            req = urllib.request.Request(
+                host_cfg["url"], data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}", **headers},
+            )
+            resp = urllib.request.urlopen(req, timeout=120)
+            resp_data = resp.read().decode("utf-8").strip()
+            print(f"[ImageUpload] urllib response status={resp.status} body={resp_data[:500]}")
+            if resp.status == 200 and resp_data.startswith("http"):
+                return True, resp_data
+            elif resp.status == 200:
+                return False, f"litterbox(urllib) 返回异常内容：{resp_data[:200]}"
+            return False, f"litterbox(urllib) HTTP {resp.status}"
+        except urllib.error.HTTPError as e:
+            err = e.read().decode("utf-8", errors="replace")[:300]
+            print(f"[ImageUpload] urllib HTTPError {e.code}: {err}")
+            return False, f"litterbox(urllib) HTTP {e.code}"
+        except Exception as e:
+            print(f"[ImageUpload] urllib exception: {e}")
+            return None
+
+    def _do_upload(self, host, file_bytes, full_filename, expiry_time):
+        host_cfg = HOSTS[host]
+        expiry_val = host_cfg["expiry"].get(expiry_time, expiry_time) if host_cfg["expiry"] else expiry_time
+        if host == "0x0.st":
+            return self._upload_0x0(file_bytes, full_filename, expiry_val)
+        elif host == "uguu.se":
+            return self._upload_uguu(file_bytes, full_filename)
+        else:
+            return self._upload_litterbox(file_bytes, full_filename, expiry_val)
+
+    def upload(self, image, host, file_name, image_format, expiry_time, retry, fallback_host, enable_upload):
+        if not enable_upload:
+            return ("", "上传功能已禁用", False)
+
+        ext = "jpg" if image_format == "jpeg" else image_format
+        full_filename = f"{file_name}.{ext}"
+
+        try:
+            file_bytes = self._encode_image(image, image_format)
+        except Exception as e:
+            return ("", f"编码图片失败：{e}", False)
+
+        attempt_hosts = [host]
+        if fallback_host != "None" and fallback_host != host:
+            attempt_hosts.append(fallback_host)
+
+        for current_host in attempt_hosts:
+            current_expiry = expiry_time
+            current_cfg = HOSTS[current_host]
+            if current_cfg["expiry"] is None:
+                pass
+            elif expiry_time not in current_cfg["expiry"]:
+                closest = list(current_cfg["expiry"].keys())[0]
+                current_expiry = closest
+                print(f"[ImageUpload] {current_host} 不支持 {expiry_time}，使用 {closest}")
+
+            for attempt in range(1, retry + 2):
+                print(f"[ImageUpload] 尝试 {current_host} (第{attempt}次)")
+                ok, result = self._do_upload(current_host, file_bytes, full_filename, current_expiry)
+                if ok:
+                    expiry_info = f"，过期时间 {current_expiry}" if current_cfg["expiry"] is not None else ""
+                    return (result, f"上传成功({current_host}){expiry_info}", True)
+                print(f"[ImageUpload] {current_host} 第{attempt}次失败：{result}")
+                if attempt <= retry:
+                    print(f"[ImageUpload] {RETRY_DELAY}秒后重试...")
+                    time.sleep(RETRY_DELAY)
+
+        expiry_info = f"，过期时间 {expiry_time}" if HOSTS[host]["expiry"] is not None else ""
+        return ("", f"所有尝试均失败({', '.join(attempt_hosts)})", False)
+
+
+class LoadImageDelete:
+
+    @classmethod
+    def INPUT_TYPES(s):
+        input_dir = folder_paths.get_input_directory()
+        files = [f for f in os.listdir(input_dir) if os.path.isfile(os.path.join(input_dir, f))]
+        return {
+            "required": {
+                "image": (sorted(files), {"image_upload": True})
+            }
+        }
+
+    CATEGORY = "ABC/image"
+    RETURN_TYPES = ("IMAGE", "MASK")
+    RETURN_NAMES = ("image", "mask")
+    FUNCTION = "load_image"
+    DESCRIPTION = "加载图像并在加载完成后自动删除源文件"
+
+    def load_image(self, image):
+        image_path = folder_paths.get_annotated_filepath(image)
+
+        img = Image.open(image_path)
+        output_images = []
+        output_masks = []
+
+        for i in ImageSequence.Iterator(img):
+            i = ImageOps.exif_transpose(i)
+            if i.mode == 'I':
+                i = i.point(lambda i: i * (1 / 255))
+            image_pil = i.convert("RGB")
+            image_np = np.array(image_pil).astype(np.float32) / 255.0
+            image_tensor = torch.from_numpy(image_np)[None,]
+
+            if 'A' in i.getbands():
+                mask = np.array(i.getchannel('A')).astype(np.float32) / 255.0
+                mask = 1.0 - torch.from_numpy(mask)
+            else:
+                mask = torch.zeros((64, 64), dtype=torch.float32, device="cpu")
+
+            output_images.append(image_tensor)
+            output_masks.append(mask.unsqueeze(0))
+
+        if len(output_images) > 1:
+            output_image = torch.cat(output_images, dim=0)
+            output_mask = torch.cat(output_masks, dim=0)
+        else:
+            output_image = output_images[0]
+            output_mask = output_masks[0]
+
+        try:
+            if os.path.exists(image_path):
+                os.remove(image_path)
+                print(f"[LoadImageDelete] Deleted source image: {image_path}")
+        except Exception as e:
+            print(f"[LoadImageDelete] Warning: Failed to delete {image_path}: {e}")
+
+        return (output_image, output_mask)
+
+    @classmethod
+    def IS_CHANGED(s, image):
+        image_path = folder_paths.get_annotated_filepath(image)
+        if not os.path.exists(image_path):
+            return float("nan")
+        m = hashlib.sha256()
+        with open(image_path, "rb") as f:
+            m.update(f.read())
+        return m.digest().hex()
+
+    @classmethod
+    def VALIDATE_INPUTS(s, image):
+        if not folder_paths.exists_annotated_filepath(image):
+            return "Image file not found. It may have been deleted after the previous run. Please re-upload the image."
+        return True
+
+
+class YAMLStringToJson:
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "yaml_string": ("STRING", {
+                    "multiline": True,
+                    "default": "",
+                    "placeholder": "在此粘贴 YAML 内容...",
+                }),
+                "indent": ("INT", {
+                    "default": 2,
+                    "min": 0,
+                    "max": 10,
+                    "step": 1,
+                    "display": "number"
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("json_string",)
+    FUNCTION = "convert"
+    CATEGORY = "ABC/utils"
+    DESCRIPTION = "将 YAML 字符串转换为 JSON 字符串"
+
+    def convert(self, yaml_string, indent):
+        try:
+            data = yaml.safe_load(yaml_string)
+            json_str = json.dumps(data, indent=indent, ensure_ascii=False, default=str)
+            return (json_str,)
+        except yaml.YAMLError as e:
+            raise RuntimeError(f"YAML 解析错误: {e}")
+        except Exception as e:
+            raise RuntimeError(f"转换错误: {e}")
+
+
+SHORTEN_HOSTS = {
+    "1pt.co": {
+        "endpoint": "https://thakkaha.dev.fast.sheridanc.on.ca/1pt/addURL.php",
+    },
+    "urlfy.org": {
+        "endpoint": "https://www.urlfy.org/api/v1/shorten",
+    },
+}
+
+FALLBACK_HOSTS_HOST = ["None"] + list(HOSTS.keys())
+FALLBACK_HOSTS_SHORTEN = ["None"] + list(SHORTEN_HOSTS.keys())
+
+
+class ShortenURL:
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "long_url": ("STRING", {
+                    "multiline": False,
+                    "default": "",
+                    "placeholder": "https://example.com/very/long/url",
+                }),
+                "host": (list(SHORTEN_HOSTS.keys()), {"default": "1pt.co"}),
+                "custom_short": ("STRING", {
+                    "multiline": False,
+                    "default": "",
+                    "placeholder": "留空则自动生成短链后缀",
+                }),
+                "retry": ("INT", {
+                    "default": 2,
+                    "min": 0,
+                    "max": 5,
+                    "step": 1,
+                }),
+                "fallback_host": (FALLBACK_HOSTS_SHORTEN, {"default": "None"}),
+                "enable": ("BOOLEAN", {
+                    "default": True,
+                    "label_on": "生成",
+                    "label_off": "禁用",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "BOOLEAN")
+    RETURN_NAMES = ("short_url", "status", "success")
+    FUNCTION = "shorten"
+    CATEGORY = "ABC/utils"
+    DESCRIPTION = "将长 URL 缩短为短链（支持重试和回退）"
+
+    def _shorten_1pt(self, long_url, custom_short):
+        host_cfg = SHORTEN_HOSTS["1pt.co"]
+        try:
+            params = {"url": long_url}
+            if custom_short and custom_short.strip():
+                cleaned = custom_short.strip().removeprefix("1pt.co/")
+                params["cu"] = cleaned
+
+            print(f"[ShortenURL] GET {host_cfg['endpoint']} params={params}")
+
+            response = requests.get(host_cfg["endpoint"], params=params, timeout=30)
+
+            print(f"[ShortenURL] response status={response.status_code} body={response.text[:500]}")
+
+            if response.status_code in (200, 201):
+                try:
+                    data = response.json()
+                    short_path = data.get("short", "")
+                    if short_path:
+                        return True, f"https://1pt.co/{short_path}"
+                    return False, f"1pt.co JSON 中无 short 字段：{response.text[:300]}"
+                except json.JSONDecodeError:
+                    return False, f"1pt.co 返回非JSON：{response.text[:300]}"
+            else:
+                return False, f"1pt.co 请求失败 HTTP {response.status_code}：{response.text[:300]}"
+
+        except requests.exceptions.Timeout:
+            return False, "请求 1pt.co 超时"
+        except requests.exceptions.ConnectionError:
+            return False, "无法连接 1pt.co"
+        except Exception as e:
+            return False, f"短链生成错误：{e}"
+
+    def _shorten_urlfy(self, long_url):
+        host_cfg = SHORTEN_HOSTS["urlfy.org"]
+        try:
+            print(f"[ShortenURL] POST {host_cfg['endpoint']} url={long_url}")
+
+            response = requests.post(host_cfg["endpoint"], json={"url": long_url}, timeout=30)
+
+            print(f"[ShortenURL] response status={response.status_code} body={response.text[:500]}")
+
+            if response.status_code in (200, 201):
+                try:
+                    data = response.json()
+                    short_url = data.get("shortUrl", data.get("short_url", ""))
+                    if short_url and short_url.startswith("http"):
+                        return True, short_url
+                    return False, f"urlfy.org JSON 中无 shortUrl：{response.text[:300]}"
+                except json.JSONDecodeError:
+                    return False, f"urlfy.org 返回非JSON：{response.text[:300]}"
+            else:
+                return False, f"urlfy.org 请求失败 HTTP {response.status_code}：{response.text[:300]}"
+
+        except requests.exceptions.Timeout:
+            return False, "请求 urlfy.org 超时"
+        except requests.exceptions.ConnectionError:
+            return False, "无法连接 urlfy.org"
+        except Exception as e:
+            return False, f"urlfy.org 短链生成错误：{e}"
+
+    def _do_shorten(self, host, long_url, custom_short):
+        if host == "1pt.co":
+            return self._shorten_1pt(long_url, custom_short)
+        elif host == "urlfy.org":
+            return self._shorten_urlfy(long_url)
+        return False, f"未实现的短链服务：{host}"
+
+    def shorten(self, long_url, host, custom_short, retry, fallback_host, enable):
+        if not enable:
+            return ("", "短链生成已禁用", False)
+
+        if not long_url or not long_url.strip():
+            return ("", "长 URL 不能为空", False)
+
+        long_url = long_url.strip()
+        if not long_url.startswith(("http://", "https://")):
+            long_url = "https://" + long_url
+
+        attempt_hosts = [host]
+        if fallback_host != "None" and fallback_host != host:
+            attempt_hosts.append(fallback_host)
+
+        for current_host in attempt_hosts:
+            for attempt in range(1, retry + 2):
+                print(f"[ShortenURL] 尝试 {current_host} (第{attempt}次)")
+                ok, result = self._do_shorten(current_host, long_url, custom_short)
+                if ok:
+                    return (result, f"短链生成成功({current_host})", True)
+                print(f"[ShortenURL] {current_host} 第{attempt}次失败：{result}")
+                if attempt <= retry:
+                    print(f"[ShortenURL] {RETRY_DELAY}秒后重试...")
+                    time.sleep(RETRY_DELAY)
+
+        return ("", f"所有尝试均失败({', '.join(attempt_hosts)})", False)
+
+
+
+
+
+class ImageTransformPIL:
+
+    INTERPOLATION_MAP = {
+        "nearest": Image.Resampling.NEAREST,
+        "bilinear": Image.Resampling.BILINEAR,
+        "bicubic": Image.Resampling.BICUBIC,
+        "lanczos": Image.Resampling.LANCZOS,
+    }
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "mode": (
+                    ["none", "rotate", "resize", "flip_h", "flip_v", "shear", "perspective"],
+                    {"default": "none"},
+                ),
+                "angle": ("FLOAT", {
+                    "default": 0.0,
+                    "min": -360.0,
+                    "max": 360.0,
+                    "step": 0.5,
+                }),
+                "resize_width": ("INT", {
+                    "default": 512,
+                    "min": 1,
+                    "max": 16384,
+                    "step": 1,
+                }),
+                "resize_height": ("INT", {
+                    "default": 512,
+                    "min": 1,
+                    "max": 16384,
+                    "step": 1,
+                }),
+                "keep_aspect_ratio": ("BOOLEAN", {
+                    "default": False,
+                    "label_on": "保持比例",
+                    "label_off": "自由缩放",
+                }),
+                "shear_x": ("FLOAT", {
+                    "default": 0.0,
+                    "min": -1.0,
+                    "max": 1.0,
+                    "step": 0.01,
+                }),
+                "shear_y": ("FLOAT", {
+                    "default": 0.0,
+                    "min": -1.0,
+                    "max": 1.0,
+                    "step": 0.01,
+                }),
+                "perspective_tl": ("STRING", {
+                    "default": "0,0",
+                    "multiline": False,
+                }),
+                "perspective_tr": ("STRING", {
+                    "default": "1,0",
+                    "multiline": False,
+                }),
+                "perspective_br": ("STRING", {
+                    "default": "1,1",
+                    "multiline": False,
+                }),
+                "perspective_bl": ("STRING", {
+                    "default": "0,1",
+                    "multiline": False,
+                }),
+                "interpolation": (
+                    list(cls.INTERPOLATION_MAP.keys()),
+                    {"default": "bicubic"},
+                ),
+                "fill_color": ("STRING", {
+                    "default": "#000000",
+                    "multiline": False,
+                }),
+                "perspective_fit": (
+                    ["original", "expand", "fit"],
+                    {"default": "original"},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK")
+    RETURN_NAMES = ("image", "mask")
+    FUNCTION = "transform"
+    CATEGORY = "ABC/image"
+    DESCRIPTION = "使用 Pillow 对图像进行旋转、缩放、翻转、剪切、透视变换"
+
+    def _parse_color(self, color_str):
+        hex_color = color_str.strip()
+        if hex_color.startswith("#"):
+            hex_color = hex_color[1:]
+        if len(hex_color) == 8:
+            r = int(hex_color[0:2], 16)
+            g = int(hex_color[2:4], 16)
+            b = int(hex_color[4:6], 16)
+            a = int(hex_color[6:8], 16)
+            return (r, g, b, a)
+        if len(hex_color) == 6:
+            return tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4)) + (255,)
+        return (0, 0, 0, 255)
+
+    def _parse_point(self, point_str):
+        parts = point_str.strip().split(",")
+        vals = [float(p.strip()) for p in parts]
+        if len(vals) != 2:
+            return (0.0, 0.0)
+        return (vals[0], vals[1])
+
+    @staticmethod
+    def _compute_perspective_coeffs(from_pts, to_pts):
+        # Compute PIL PERSPECTIVE coefficients mapping from_pts -> to_pts
+        # from_pts[i] in output → to_pts[i] in source
+        # Result: for output (x,y), source = (a*x+b*y+c)/(g*x+h*y+1), (d*x+e*y+f)/(g*x+h*y+1)
+        matrix = []
+        rhs = []
+        for (x, y), (u, v) in zip(from_pts, to_pts):
+            matrix.append([x, y, 1, 0, 0, 0, -u * x, -u * y])
+            rhs.append(u)
+            matrix.append([0, 0, 0, x, y, 1, -v * x, -v * y])
+            rhs.append(v)
+        M = np.array(matrix, dtype=np.float64)
+        B = np.array(rhs, dtype=np.float64)
+        coeffs = np.linalg.solve(M, B)
+        return tuple(coeffs.tolist())
+
+    def transform(self, image, mode, angle, resize_width, resize_height,
+                  keep_aspect_ratio, shear_x, shear_y,
+                  perspective_tl, perspective_tr, perspective_br, perspective_bl,
+                  interpolation, fill_color, perspective_fit):
+        img = image[0].cpu().numpy()
+        img = (img * 255).astype(np.uint8)
+        pil_img = Image.fromarray(img).convert("RGBA")
+
+        resample = self.INTERPOLATION_MAP.get(interpolation, Image.Resampling.BICUBIC)
+        bg_color = self._parse_color(fill_color)
+
+        if mode == "none":
+            pass
+
+        elif mode == "rotate":
+            if angle != 0:
+                pil_img = pil_img.rotate(angle, resample=resample, expand=True, fillcolor=bg_color)
+
+        elif mode == "resize":
+            if keep_aspect_ratio:
+                orig_w, orig_h = pil_img.size
+                ratio = min(resize_width / orig_w, resize_height / orig_h)
+                new_w = max(1, int(orig_w * ratio))
+                new_h = max(1, int(orig_h * ratio))
+                pil_img = pil_img.resize((new_w, new_h), resample=resample)
+            else:
+                pil_img = pil_img.resize((resize_width, resize_height), resample=resample)
+
+        elif mode == "flip_h":
+            pil_img = pil_img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+
+        elif mode == "flip_v":
+            pil_img = pil_img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+
+        elif mode == "shear":
+            if shear_x != 0 or shear_y != 0:
+                orig_size = pil_img.size
+                pil_img = pil_img.transform(
+                    orig_size, Image.Transform.AFFINE,
+                    (1, shear_x, 0, shear_y, 1, 0),
+                    resample=resample, fillcolor=bg_color,
+                )
+
+        elif mode == "perspective":
+            w, h = pil_img.size
+            tl = self._parse_point(perspective_tl)
+            tr = self._parse_point(perspective_tr)
+            br = self._parse_point(perspective_br)
+            bl = self._parse_point(perspective_bl)
+
+            from_pts = [
+                (tl[0] * w, tl[1] * h),
+                (tr[0] * w, tr[1] * h),
+                (br[0] * w, br[1] * h),
+                (bl[0] * w, bl[1] * h),
+            ]
+            to_pts = [(0.0, 0.0), (float(w), 0.0), (float(w), float(h)), (0.0, float(h))]
+
+            if perspective_fit == "expand" or perspective_fit == "fit":
+                xs = [p[0] for p in from_pts]
+                ys = [p[1] for p in from_pts]
+                min_x = min(min(xs), 0.0)
+                min_y = min(min(ys), 0.0)
+                max_x = max(max(xs), float(w))
+                max_y = max(max(ys), float(h))
+
+                if perspective_fit == "fit":
+                    bbox_w = max_x - min_x
+                    bbox_h = max_y - min_y
+                    scale = min(w / bbox_w, h / bbox_h) if bbox_w > 0 and bbox_h > 0 else 1.0
+                    center_x = (min_x + max_x) / 2.0
+                    center_y = (min_y + max_y) / 2.0
+                    from_pts = [
+                        ((p[0] - center_x) * scale + w / 2.0,
+                         (p[1] - center_y) * scale + h / 2.0)
+                        for p in from_pts
+                    ]
+                    out_size = (w, h)
+                    coeffs = self._compute_perspective_coeffs(from_pts, to_pts)
+                    pil_img = pil_img.transform(
+                        out_size, Image.Transform.PERSPECTIVE, coeffs,
+                        resample=resample, fillcolor=bg_color,
+                    )
+                else:
+                    new_w = int(math.ceil(max_x - min_x))
+                    new_h = int(math.ceil(max_y - min_y))
+                    shifted_from_pts = [(p[0] - min_x, p[1] - min_y) for p in from_pts]
+                    shifted_to_pts = [(0.0, 0.0), (float(w), 0.0), (float(w), float(h)), (0.0, float(h))]
+                    coeffs = self._compute_perspective_coeffs(shifted_from_pts, shifted_to_pts)
+                    out_size = (max(new_w, 1), max(new_h, 1))
+                    pil_img = pil_img.transform(
+                        out_size, Image.Transform.PERSPECTIVE, coeffs,
+                        resample=resample, fillcolor=bg_color,
+                    )
+            else:
+                coeffs = self._compute_perspective_coeffs(from_pts, to_pts)
+                pil_img = pil_img.transform(
+                    pil_img.size, Image.Transform.PERSPECTIVE, coeffs,
+                    resample=resample, fillcolor=bg_color,
+                )
+
+        result = pil_img.convert("RGBA")
+        r, g, b, a = result.split()
+        result_rgb = Image.merge("RGB", (r, g, b))
+        result_np = np.array(result_rgb).astype(np.float32) / 255.0
+        mask_np = np.array(a).astype(np.float32) / 255.0
+        mask_tensor = 1.0 - torch.from_numpy(mask_np)[None, :, :]
+        result_tensor = torch.from_numpy(result_np)[None,]
+        return (result_tensor, mask_tensor)
+
+
+class SaveImageWebP:
+    def __init__(self):
+        self.output_dir = folder_paths.get_output_directory()
+        self.type = "output"
+        self.prefix_append = ""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "filename_prefix": ("STRING", {
+                    "default": "ABC/WebP",
+                    "multiline": False,
+                }),
+                "quality": ("INT", {
+                    "default": 90,
+                    "min": 1,
+                    "max": 100,
+                    "step": 1,
+                }),
+                "lossless": ("BOOLEAN", {
+                    "default": False,
+                    "label_on": "无损",
+                    "label_off": "有损",
+                }),
+                "method": ("INT", {
+                    "default": 4,
+                    "min": 0,
+                    "max": 6,
+                    "step": 1,
+                }),
+            },
+            "hidden": {
+                "prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("images",)
+    FUNCTION = "save_images"
+    OUTPUT_NODE = True
+    CATEGORY = "ABC/image"
+    DESCRIPTION = "将图像保存为 WebP 格式（预览亦为 WebP）"
+
+    def _create_webp_metadata(self, pil_image, prompt, extra_pnginfo):
+        """Creates EXIF metadata bytes for WebP images."""
+        exif_data = pil_image.getexif()
+        if args.disable_metadata:
+            return exif_data
+        if prompt is not None:
+            exif_data[0x0110] = "prompt:{}".format(json.dumps(prompt))  # EXIF 0x0110 = Model
+        if extra_pnginfo is not None:
+            inital_exif_tag = 0x010F  # EXIF 0x010f = Make
+            for key, value in extra_pnginfo.items():
+                exif_data[inital_exif_tag] = "{}:{}".format(key, json.dumps(value))
+                inital_exif_tag -= 1
+        return exif_data
+
+    def save_images(self, images, filename_prefix="ABC/WebP", quality=90, lossless=False, method=4, prompt=None, extra_pnginfo=None):
+        filename_prefix += self.prefix_append
+        full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
+            filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0]
+        )
+        results = list()
+        for (batch_number, image) in enumerate(images):
+            i = 255. * image.cpu().numpy()
+            img = Image.fromarray(np.clip(i, 0, 255).astype(np.uint8))
+            exif_data = self._create_webp_metadata(img, prompt, extra_pnginfo)
+
+            filename_with_batch_num = filename.replace("%batch_num%", str(batch_number))
+            file = f"{filename_with_batch_num}_{counter:05}_.webp"
+            img.save(
+                os.path.join(full_output_folder, file),
+                exif=exif_data,
+                quality=quality,
+                lossless=lossless,
+                method=method,
+            )
+            print(f"[SaveImageWebP] saved {file} quality={quality} lossless={lossless} method={method}")
+            results.append({
+                "filename": file,
+                "subfolder": subfolder,
+                "type": self.type
+            })
+            counter += 1
+
+        return {"ui": {"images": results}, "result": (images,)}
+
+
+NODE_CLASS_MAPPINGS = {
+    "ImageUpload": ImageUpload,
+    "LoadImageDelete": LoadImageDelete,
+    "YAMLStringToJson": YAMLStringToJson,
+    "ShortenURL": ShortenURL,
+    "ImageTransformPIL": ImageTransformPIL,
+    "SaveImageWebP": SaveImageWebP,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "ImageUpload": "Upload Image",
+    "LoadImageDelete": "Load Image (Auto Delete)",
+    "YAMLStringToJson": "YAML String To JSON",
+    "ShortenURL": "Shorten URL",
+    "ImageTransformPIL": "Image Transform (PIL)",
+    "SaveImageWebP": "Save Image (WebP)",
+}
