@@ -4,6 +4,7 @@ import json
 import hashlib
 import math
 import time
+import random
 import urllib.request
 import urllib.error
 
@@ -905,6 +906,34 @@ class SaveImageWebP:
         return {"ui": {"images": results}, "result": (images,)}
 
 
+class PreviewImageWebP(SaveImageWebP):
+    def __init__(self):
+        super().__init__()
+        self.output_dir = folder_paths.get_temp_directory()
+        self.type = "temp"
+        self.prefix_append = "_temp_" + ''.join(random.choice("abcdefghijklmnopqrstupvxyz") for x in range(5))
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+            },
+        }
+
+    CATEGORY = "ABC/image"
+    DESCRIPTION = "以 WebP 格式预览图像（临时文件，不保存到输出目录）"
+
+    def save_images(self, images):
+        return super().save_images(
+            images,
+            filename_prefix="preview",
+            quality=90,
+            lossless=False,
+            method=4,
+        )
+
+
 NODE_CLASS_MAPPINGS = {
     "ImageUpload": ImageUpload,
     "LoadImageDelete": LoadImageDelete,
@@ -912,6 +941,7 @@ NODE_CLASS_MAPPINGS = {
     "ShortenURL": ShortenURL,
     "ImageTransformPIL": ImageTransformPIL,
     "SaveImageWebP": SaveImageWebP,
+    "PreviewImageWebP": PreviewImageWebP,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -921,4 +951,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ShortenURL": "Shorten URL",
     "ImageTransformPIL": "Image Transform (PIL)",
     "SaveImageWebP": "Save Image (WebP)",
+    "PreviewImageWebP": "Preview Image (WebP)",
 }

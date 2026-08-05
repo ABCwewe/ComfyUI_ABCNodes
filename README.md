@@ -20,6 +20,7 @@ git clone https://github.com/ABCwewe/ComfyUI_ABCNodes.git
 | 节点 | 显示名 | 功能 |
 |---|---|---|
 | SaveImageWebP | Save Image (WebP) | 将图像保存为 WebP 格式，支持质量、无损/有损、压缩方法设置，预览同为此 WebP 文件 |
+| PreviewImageWebP | Preview Image (WebP) | 以 WebP 格式预览图像（临时文件，不保存到输出目录） |
 | ImageUpload | Upload Image | 上传图片到临时图床（0x0.st / uguu.se / litterbox.catbox.moe），支持过期时间、重试与回退站点 |
 | LoadImageDelete | Load Image (Auto Delete) | 加载输入图片并在加载完成后自动删除源文件 |
 | ImageTransformPIL | Image Transform (PIL) | 基于 Pillow 的图像变换：旋转、缩放、翻转、剪切、透视 |
@@ -43,6 +44,10 @@ git clone https://github.com/ABCwewe/ComfyUI_ABCNodes.git
 - `method`：压缩方法（0–6，越大越慢但压缩率越高，默认 4）
 
 批处理输入的每一帧会分别保存为独立文件。工作流信息（prompt / extra_pnginfo）会以 EXIF 形式写入 WebP 元数据，可通过 `--disable-metadata` 启动参数关闭。
+
+### Preview Image (WebP)
+
+与 Save Image (WebP) 相同的 WebP 编码，但保存到 ComfyUI 的 `temp/` 目录（`type: "temp"`），仅用于工作流内预览，不写入输出目录。前端预览显示的就是该 WebP 文件本身。
 
 ### Upload Image
 
