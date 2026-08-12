@@ -25,6 +25,13 @@ git clone https://github.com/ABCwewe/ComfyUI_ABCNodes.git
 | LoadImageDelete | Load Image (Auto Delete) | 加载输入图片并在加载完成后自动删除源文件 |
 | ImageTransformPIL | Image Transform (PIL) | 基于 Pillow 的图像变换：旋转、缩放、翻转、剪切、透视 |
 
+### ABC/file
+
+| 节点 | 显示名 | 功能 |
+|---|---|---|
+| ListFolderFiles | List Files From Folder | 遍历文件夹下的文件，按文件名排序，按索引选择（支持选择/排除后缀模式） |
+| LoadFileFromPath | Load File From Path | 按路径读取文件：图像文件输出 IMAGE，文本文件输出字符串 |
+
 ### ABC/utils
 
 | 节点 | 显示名 | 功能 |
@@ -48,6 +55,26 @@ git clone https://github.com/ABCwewe/ComfyUI_ABCNodes.git
 ### Preview Image (WebP)
 
 与 Save Image (WebP) 相同的 WebP 编码，但保存到 ComfyUI 的 `temp/` 目录（`type: "temp"`），仅用于工作流内预览，不写入输出目录。前端预览显示的就是该 WebP 文件本身。
+
+### List Files From Folder
+
+遍历文件夹的直接子文件（不递归子目录），按文件名自然排序（`file2` < `file10`），按索引取一个文件。
+
+- `folder_path`：文件夹路径，绝对或相对（相对路径基于 ComfyUI 工作目录解析），输出为绝对路径
+- `mode`：`选择`（默认）— 仅保留匹配后缀的文件；`排除` — 剔除匹配后缀的文件
+- `extensions`：后缀名列表，逗号分隔，大小写不敏感，可带前导点（`png, .JPG, webp`）；留空时选择模式返回全部、排除模式不排除任何
+- `index`：排序后的文件索引（从 0 开始），越界时输出空字符串
+
+输出：`(file_path, file_name, file_stem, index)`。路径为空或目录不存在时抛出错误。
+
+### Load File From Path
+
+按路径读取单个文件，输出类型为 `*`（任意类型），可连接 IMAGE 或 STRING 下游。
+
+- 路径解析：绝对路径 → 工作目录相对路径 → ComfyUI `input/` 目录，按序尝试
+- 图像文件（png/jpg/jpeg/webp/gif/bmp/tif/tiff）→ IMAGE 张量（GIF 多帧合并为批）
+- 其他文件 → UTF-8 文本字符串（无法解码的字节以替换符代替）
+- 文件不存在时抛出错误，列出所有尝试过的路径
 
 ### Upload Image
 

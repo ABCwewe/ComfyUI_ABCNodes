@@ -3,6 +3,7 @@ import io
 import json
 import hashlib
 import math
+import re
 import time
 import random
 import urllib.request
@@ -934,6 +935,162 @@ class PreviewImageWebP(SaveImageWebP):
         )
 
 
+def _natural_sort_key(name):
+    """Natural sort: file2 < file10, case-insensitive."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r'(\d+)', name)]
+
+
+def _normalize_extensions(ext_str):
+    """' png, .JPG, webp ' -> {'png', 'jpg', 'webp'}"""
+    exts = set()
+    for part in (ext_str or "").split(","):
+        part = part.strip().lower().lstrip(".")
+        if part:
+            exts.add(part)
+    return exts
+
+
+class ListFolderFiles:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "folder_path": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "placeholder": "文件夹路径（绝对或相对）",
+                }),
+                "mode": ("BOOLEAN", {
+                    "default": True,
+                    "label_on": "选择",
+                    "label_off": "排除",
+                }),
+                "extensions": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "placeholder": "png, jpg, webp（逗号分隔）",
+                }),
+                "index": ("INT", {
+                    "default": 0,
+                    "min": 0,
+                    "step": 1,
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING", "INT")
+    RETURN_NAMES = ("file_path", "file_name", "file_stem", "index")
+    FUNCTION = "list_files"
+    CATEGORY = "ABC/file"
+    DESCRIPTION = "遍历文件夹下的文件，按文件名排序，按索引选择（支持选择/排除后缀模式）"
+
+    def list_files(self, folder_path, mode, extensions, index):
+        if not folder_path or not folder_path.strip():
+            raise RuntimeError("文件夹路径不能为空")
+
+        folder_path = folder_path.strip()
+        if not os.path.isabs(folder_path):
+            folder_path = os.path.join(os.getcwd(), folder_path)
+        folder_path = os.path.abspath(folder_path)
+
+        if not os.path.isdir(folder_path):
+            raise RuntimeError(f"目录不存在: {folder_path}")
+
+        files = [f for f in os.listdir(folder_path) if os.path.isfile(os.path.join(folder_path, f))]
+        files.sort(key=_natural_sort_key)
+
+        exts = _normalize_extensions(extensions)
+        if exts:
+            if mode:
+                files = [f for f in files if os.path.splitext(f)[1].lstrip(".").lower() in exts]
+            else:
+                files = [f for f in files if os.path.splitext(f)[1].lstrip(".").lower() not in exts]
+
+        print(f"[ListFolderFiles] dir={folder_path} mode={'select' if mode else 'exclude'} exts={sorted(exts)} total={len(files)}")
+
+        if index >= len(files):
+            return ("", "", "", index)
+
+        name = files[index]
+        stem = os.path.splitext(name)[0]
+        return (os.path.join(folder_path, name), name, stem, index)
+
+
+IMAGE_FILE_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"}
+
+
+class LoadFileFromPath:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "file_path": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "placeholder": "文件绝对或相对路径",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("*",)
+    RETURN_NAMES = ("content",)
+    FUNCTION = "load_file"
+    CATEGORY = "ABC/file"
+    DESCRIPTION = "按路径读取文件：图像文件输出 IMAGE，文本文件输出字符串"
+
+    def _resolve_path(self, file_path):
+        if not file_path or not file_path.strip():
+            raise RuntimeError("文件路径不能为空")
+        file_path = file_path.strip()
+
+        if os.path.isabs(file_path):
+            if os.path.exists(file_path):
+                return file_path
+            raise RuntimeError(f"文件不存在: {file_path}")
+
+        candidates = [
+            os.path.join(os.getcwd(), file_path),
+            os.path.join(folder_paths.get_input_directory(), file_path),
+        ]
+        for candidate in candidates:
+            if os.path.exists(candidate):
+                return os.path.abspath(candidate)
+        raise RuntimeError(f"文件不存在（已尝试: {', '.join(candidates)}）")
+
+    def _load_image(self, path):
+        img = Image.open(path)
+        output_images = []
+        for i in ImageSequence.Iterator(img):
+            i = ImageOps.exif_transpose(i)
+            if i.mode == 'I':
+                i = i.point(lambda i: i * (1 / 255))
+            image_pil = i.convert("RGB")
+            image_np = np.array(image_pil).astype(np.float32) / 255.0
+            output_images.append(torch.from_numpy(image_np)[None,])
+        img.close()
+
+        if len(output_images) > 1:
+            output_image = torch.cat(output_images, dim=0)
+        else:
+            output_image = output_images[0]
+
+        print(f"[LoadFileFromPath] image {path} shape={tuple(output_image.shape)}")
+        return (output_image,)
+
+    def _load_text(self, path):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        print(f"[LoadFileFromPath] text {path} chars={len(text)}")
+        return (text,)
+
+    def load_file(self, file_path):
+        path = self._resolve_path(file_path)
+        ext = os.path.splitext(path)[1].lstrip(".").lower()
+        if ext in IMAGE_FILE_EXTENSIONS:
+            return self._load_image(path)
+        return self._load_text(path)
+
+
 NODE_CLASS_MAPPINGS = {
     "ImageUpload": ImageUpload,
     "LoadImageDelete": LoadImageDelete,
@@ -942,6 +1099,8 @@ NODE_CLASS_MAPPINGS = {
     "ImageTransformPIL": ImageTransformPIL,
     "SaveImageWebP": SaveImageWebP,
     "PreviewImageWebP": PreviewImageWebP,
+    "ListFolderFiles": ListFolderFiles,
+    "LoadFileFromPath": LoadFileFromPath,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -952,4 +1111,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ImageTransformPIL": "Image Transform (PIL)",
     "SaveImageWebP": "Save Image (WebP)",
     "PreviewImageWebP": "Preview Image (WebP)",
+    "ListFolderFiles": "List Files From Folder",
+    "LoadFileFromPath": "Load File From Path",
 }
