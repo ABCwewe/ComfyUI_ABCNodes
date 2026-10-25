@@ -16,6 +16,8 @@ import requests
 from PIL import Image, ImageOps, ImageSequence
 
 import folder_paths
+import comfy.sd
+import comfy.utils
 from comfy.cli_args import args
 
 
@@ -1091,6 +1093,334 @@ class LoadFileFromPath:
         return self._load_text(path)
 
 
+class LoadFolderTxtFiles:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "folder_path": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "placeholder": "文件夹路径（绝对或相对）",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("text",)
+    FUNCTION = "load_folder"
+    CATEGORY = "ABC/file"
+    DESCRIPTION = "读取文件夹下所有 .txt 文件（非递归），按文件名自然排序，用换行合并为一个字符串"
+
+    @staticmethod
+    def _resolve_folder(folder_path):
+        if not folder_path or not folder_path.strip():
+            raise RuntimeError("文件夹路径不能为空")
+        folder_path = folder_path.strip()
+
+        if os.path.isabs(folder_path):
+            candidates = [folder_path]
+        else:
+            candidates = [
+                os.path.join(os.getcwd(), folder_path),
+                os.path.join(folder_paths.get_input_directory(), folder_path),
+            ]
+
+        for candidate in candidates:
+            if os.path.isdir(candidate):
+                return os.path.abspath(candidate)
+        raise RuntimeError(f"目录不存在（已尝试: {', '.join(candidates)}）")
+
+    def load_folder(self, folder_path):
+        folder = self._resolve_folder(folder_path)
+        names = [
+            name for name in os.listdir(folder)
+            if name.lower().endswith(".txt") and os.path.isfile(os.path.join(folder, name))
+        ]
+        names.sort(key=_natural_sort_key)
+
+        parts = []
+        for name in names:
+            path = os.path.join(folder, name)
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                content = f.read()
+            content = content.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+            print(f"[LoadFolderTxtFiles] {path} chars={len(content)}")
+            if content:
+                parts.append(content)
+
+        if not names:
+            print(f"[LoadFolderTxtFiles] 警告: 目录中没有 .txt 文件: {folder}")
+
+        merged = "\n".join(parts)
+        print(f"[LoadFolderTxtFiles] dir={folder} files={len(names)} chars={len(merged)}")
+        return (merged,)
+
+    @classmethod
+    def IS_CHANGED(cls, folder_path):
+        try:
+            folder = cls._resolve_folder(folder_path)
+        except Exception:
+            return float("nan")
+
+        digest = hashlib.sha256()
+        for name in sorted(os.listdir(folder), key=_natural_sort_key):
+            path = os.path.join(folder, name)
+            if not (name.lower().endswith(".txt") and os.path.isfile(path)):
+                continue
+            stat = os.stat(path)
+            digest.update(name.encode("utf-8", "replace"))
+            digest.update(str(stat.st_mtime_ns).encode())
+            digest.update(str(stat.st_size).encode())
+        return digest.hexdigest()
+
+
+WL_MARKER_ANY = re.compile(r"<wlr:[^<>]*>")
+MAX_EXPAND_ROUNDS = 100
+MAX_EXPAND_CHARS = 1024 * 1024
+
+
+class TagDictReplace:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "dictionary": ("STRING", {
+                    "default": "",
+                    "multiline": True,
+                    "placeholder": "每行一个 键=值",
+                }),
+                "text": ("STRING", {
+                    "default": "",
+                    "multiline": True,
+                    "placeholder": "待替换文本",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("text",)
+    FUNCTION = "replace"
+    CATEGORY = "ABC/text"
+    DESCRIPTION = "按 xxx=xxx 字典替换文本：最长键优先、任意位置匹配、迭代到无命中；<wlr:...> 内部不参与替换"
+
+    @staticmethod
+    def _parse_dictionary(dictionary):
+        mapping = {}
+        for line in dictionary.lstrip("\ufeff").splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            if key:
+                mapping[key] = value.strip()
+        return mapping
+
+    def replace(self, dictionary, text):
+        mapping = self._parse_dictionary(dictionary or "")
+        if not mapping or not text:
+            return (text,)
+
+        keys = sorted(mapping, key=len, reverse=True)
+        seen = {text}
+        current = text
+
+        for round_index in range(1, MAX_EXPAND_ROUNDS + 1):
+            out = []
+            i = 0
+            hit = False
+            while i < len(current):
+                marker = WL_MARKER_ANY.match(current, i)
+                if marker:
+                    out.append(marker.group(0))
+                    i = marker.end()
+                    continue
+                for key in keys:
+                    if current.startswith(key, i):
+                        out.append(mapping[key])
+                        i += len(key)
+                        hit = True
+                        break
+                else:
+                    out.append(current[i])
+                    i += 1
+
+            expanded = "".join(out)
+            if not hit:
+                break
+            if len(expanded) > MAX_EXPAND_CHARS:
+                print(f"[TagDictReplace] 警告: 展开结果超过 {MAX_EXPAND_CHARS} 字符，停止于第 {round_index} 轮")
+                current = expanded
+                break
+            if expanded in seen:
+                print(f"[TagDictReplace] 警告: 检测到循环展开，停止于第 {round_index} 轮")
+                current = expanded
+                break
+
+            seen.add(expanded)
+            current = expanded
+        else:
+            print(f"[TagDictReplace] 警告: 达到最大展开轮数 {MAX_EXPAND_ROUNDS}，停止")
+
+        print(f"[TagDictReplace] keys={len(keys)} in={len(text)} out={len(current)}")
+        return (current,)
+
+
+WLR_LORA_RX = re.compile(r"<wlr:([^:<>]*):([^:<>]*):([^:<>]*):([^:<>]*)>")
+WLR_CLEAN_RX = re.compile(r"<wlr:[^<>]*>[ \t]*[,，]?[ \t]*")
+LORA_EXT_RX = re.compile(r"\.(?:safetensors|ckpt|pt2|pt|bin|pth|pkl|sft)$", re.IGNORECASE)
+
+
+def _normalize_lora_rel(rel):
+    path = (rel or "").strip().replace("\\", "/")
+    if not path:
+        raise RuntimeError("LoRA 路径为空")
+    path = LORA_EXT_RX.sub("", path)
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        raise RuntimeError(f"非法 LoRA 路径: {rel!r}")
+    return "/".join(parts)
+
+
+def _build_lora_index():
+    exact = {}
+    folded = {}
+    ambiguous = set()
+    for name in folder_paths.get_filename_list("loras"):
+        try:
+            key = _normalize_lora_rel(name)
+        except RuntimeError:
+            print(f"[DynamicLoraWL] 跳过非法 LoRA 文件名: {name!r}")
+            continue
+        current = exact.get(key)
+        if current is None or (
+            not current.lower().endswith(".safetensors")
+            and name.lower().endswith(".safetensors")
+        ):
+            exact[key] = name
+
+        folded_key = key.casefold()
+        if folded_key in ambiguous:
+            continue
+        previous = folded.get(folded_key)
+        if previous is None:
+            folded[folded_key] = name
+        elif previous != name:
+            ambiguous.add(folded_key)
+            folded.pop(folded_key, None)
+    return exact, folded, ambiguous
+
+
+def _resolve_lora_path(rel, index):
+    exact, folded, ambiguous = index
+    key = _normalize_lora_rel(rel)
+
+    name = exact.get(key)
+    if name is None:
+        folded_key = key.casefold()
+        if folded_key in ambiguous:
+            raise RuntimeError(f"LoRA 路径大小写不唯一，无法确定: {rel!r}")
+        name = folded.get(folded_key)
+        if name is None:
+            raise RuntimeError(f"LoRA 未找到: {rel!r}（标准化为 {key!r}）")
+        print(f"[DynamicLoraWL] 大小写匹配: {rel} -> {name}")
+
+    return folder_paths.get_full_path_or_raise("loras", name)
+
+
+def _assert_wlr_markers(text):
+    pos = 0
+    for match in WLR_LORA_RX.finditer(text):
+        gap = text[pos:match.start()]
+        if "<wlr:" in gap:
+            bad = gap[gap.index("<wlr:"):]
+            raise RuntimeError(f"无法解析的 LoRA 标记（应为 <wlr:路径:B:C:D>）: {bad[:80]!r}")
+        pos = match.end()
+
+    tail = text[pos:]
+    if "<wlr:" in tail:
+        bad = tail[tail.index("<wlr:"):]
+        raise RuntimeError(f"无法解析的 LoRA 标记（应为 <wlr:路径:B:C:D>）: {bad[:80]!r}")
+
+
+def _parse_lora_weight(raw, fallback):
+    raw = raw.strip()
+    if not raw:
+        return fallback
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(f"LoRA 权重不是数字: {raw!r}")
+    if not math.isfinite(value):
+        raise RuntimeError(f"LoRA 权重必须是有限数字: {raw!r}")
+    return value
+
+
+def _clean_lora_text(text):
+    cleaned = WLR_CLEAN_RX.sub("", text)
+    cleaned = re.sub(r"([,，])[ \t]*[,，]", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]+([,，])", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip(" \t\r\n,，")
+
+
+class DynamicLoraWL:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "clip": ("CLIP",),
+                "text": ("STRING", {
+                    "default": "",
+                    "multiline": True,
+                    "placeholder": "<wlr:Anima\\Chara\\...:1:1:1>",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "CLIP", "STRING")
+    RETURN_NAMES = ("model", "clip", "clean_text")
+    FUNCTION = "load_loras"
+    CATEGORY = "ABC/lora"
+    DESCRIPTION = "解析文本中的 <wlr:相对路径:B:C:D>，按顺序加载 LoRA（C=UNet、D=CLIP；C/D 为空或 1 时使用 B），并输出剔除标记后的干净文本"
+
+    def load_loras(self, model, clip, text):
+        text = text or ""
+        _assert_wlr_markers(text)
+        matches = list(WLR_LORA_RX.finditer(text))
+        if not matches:
+            return (model, clip, text)
+
+        index = _build_lora_index()
+        loaded = {}
+
+        for match in matches:
+            rel, b_raw, c_raw, d_raw = match.groups()
+            path = _resolve_lora_path(rel, index)
+
+            b = _parse_lora_weight(b_raw, 1.0)
+            unet_weight = _parse_lora_weight(c_raw, b)
+            clip_weight = _parse_lora_weight(d_raw, b)
+            if unet_weight == 1.0:
+                unet_weight = b
+            if clip_weight == 1.0:
+                clip_weight = b
+
+            lora = loaded.get(path)
+            if lora is None:
+                lora = comfy.utils.load_torch_file(path, safe_load=True)
+                loaded[path] = lora
+                print(f"[DynamicLoraWL] loaded {path}")
+
+            model, clip = comfy.sd.load_lora_for_models(
+                model, clip, lora, unet_weight, clip_weight
+            )
+            print(f"[DynamicLoraWL] applied {rel} unet={unet_weight} clip={clip_weight}")
+
+        return (model, clip, _clean_lora_text(text))
+
+
 NODE_CLASS_MAPPINGS = {
     "ImageUpload": ImageUpload,
     "LoadImageDelete": LoadImageDelete,
@@ -1101,6 +1431,9 @@ NODE_CLASS_MAPPINGS = {
     "PreviewImageWebP": PreviewImageWebP,
     "ListFolderFiles": ListFolderFiles,
     "LoadFileFromPath": LoadFileFromPath,
+    "LoadFolderTxtFiles": LoadFolderTxtFiles,
+    "TagDictReplace": TagDictReplace,
+    "DynamicLoraWL": DynamicLoraWL,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1113,4 +1446,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "PreviewImageWebP": "Preview Image (WebP)",
     "ListFolderFiles": "List Files From Folder",
     "LoadFileFromPath": "Load File From Path",
+    "LoadFolderTxtFiles": "Load Folder TXT (Merge)",
+    "TagDictReplace": "Tag Dictionary Replace",
+    "DynamicLoraWL": "Dynamic LoRA (wlr)",
 }

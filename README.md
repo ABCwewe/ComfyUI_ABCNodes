@@ -31,6 +31,19 @@ git clone https://github.com/ABCwewe/ComfyUI_ABCNodes.git
 |---|---|---|
 | ListFolderFiles | List Files From Folder | 遍历文件夹下的文件，按文件名排序，按索引选择（支持选择/排除后缀模式） |
 | LoadFileFromPath | Load File From Path | 按路径读取文件：图像文件输出 IMAGE，文本文件输出字符串 |
+| LoadFolderTxtFiles | Load Folder TXT (Merge) | 读取文件夹下所有 `.txt` 文件（非递归），按自然排序用换行合并为一个字符串 |
+
+### ABC/text
+
+| 节点 | 显示名 | 功能 |
+|---|---|---|
+| TagDictReplace | Tag Dictionary Replace | 按 `键=值` 字典替换文本，最长键优先、迭代展开，保护 `<wlr:...>` 标记 |
+
+### ABC/lora
+
+| 节点 | 显示名 | 功能 |
+|---|---|---|
+| DynamicLoraWL | Dynamic LoRA (wlr) | 从文本中的 `<wlr:相对路径:B:C:D>` 动态加载多个 LoRA，并输出剔除标记后的干净文本 |
 
 ### ABC/utils
 
@@ -75,6 +88,39 @@ git clone https://github.com/ABCwewe/ComfyUI_ABCNodes.git
 - 图像文件（png/jpg/jpeg/webp/gif/bmp/tif/tiff）→ IMAGE 张量（GIF 多帧合并为批）
 - 其他文件 → UTF-8 文本字符串（无法解码的字节以替换符代替）
 - 文件不存在时抛出错误，列出所有尝试过的路径
+
+### Load Folder TXT (Merge)
+
+读取文件夹下（不递归子目录）所有 `.txt` 文件，按文件名自然排序（`file2` < `file10`），用换行合并为一个字符串。
+
+- `folder_path`：绝对路径 → ComfyUI 工作目录相对路径 → `input/` 目录，按序解析
+- 文件编码按 UTF-8（兼容 BOM）读取；`CRLF`/`CR` 统一为 `LF`
+- 每个文件去掉首尾空行后拼接，文件之间只保留一个换行，文件内部空行保留
+- 目录为空时输出空字符串并打印警告；路径不存在或不是目录时报错
+
+### Tag Dictionary Replace
+
+输入每行一个 `键=值` 的字典和待替换文本，输出替换后的字符串。
+
+- 按第一个 `=` 切分；空行、无 `=` 行、空键跳过；重复键后出现的覆盖先前的
+- 键按长度降序匹配，每个位置取最长命中键，因此 `异色达妮娅` 不会被 `达妮娅` 截断
+- 纯字面匹配、区分大小写、可出现在任意位置；`ams` 也会命中 `hamster` 内部
+- 替换结果继续参与匹配，直到某一轮没有任何命中，支持 `娅娅→达妮娅→完整 tag` 这类别名链
+- 扫描时整段跳过 `<wlr:...>`，LoRA 路径中的角色名不会被二次替换
+- 循环（`A=B,B=A`）或无限增长（`a→aa`）时打印警告并返回当前结果；最大 100 轮、结果上限 1 MiB
+
+### Dynamic LoRA (wlr)
+
+从输入文本中解析 `<wlr:相对路径:B:C:D>` 并依次加载 LoRA。
+
+- `A`：`models/loras` 下的相对路径，不带扩展名也可；`\` 与 `/` 均可，自动忽略大小写差异，扩展名（`.safetensors` 等）可省略
+- `B`：LoRA 总权重，空则为 `1`
+- `C`：UNet 权重，空或等于 `1` 时使用 `B`
+- `D`：CLIP 权重，空或等于 `1` 时使用 `B`
+- 例如 `:0.8:1:1` → UNet 0.8 / CLIP 0.8；`<wlr:A:0.8:0:1>` → UNet 0 / CLIP 0.8
+- 标记按出现顺序叠加；同一路径在一次执行中只读取一次
+- 路径缺失、权重非法、标记字段数不是四个时直接报错
+- 输出 `clean_text`：删除所有 `<wlr:...>` 及紧随的一个逗号/空白，折叠多余逗号与空格，保留换行；没有标记时原样返回输入文本
 
 ### Upload Image
 
