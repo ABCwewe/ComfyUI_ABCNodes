@@ -1266,6 +1266,57 @@ class TagDictReplace:
         return (current,)
 
 
+_STRING_CACHE = {}
+
+
+class StringCache:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "optional": {
+                "text": ("STRING", {"forceInput": True}),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("text",)
+    FUNCTION = "cache_string"
+    OUTPUT_NODE = True
+    CATEGORY = "ABC/text"
+    DESCRIPTION = "字符串缓存节点：一个输入一个输出。输入非空时更新缓存并输出；输入为空或未连接时自动输出缓存。参考 PreviewAny 附带文本预览框展示当前缓存内容。"
+
+    @classmethod
+    def IS_CHANGED(cls, text=None, unique_id=None, **kwargs):
+        return float("NaN")
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, **kwargs):
+        return True
+
+    def cache_string(self, text=None, unique_id=None, string=None, **kwargs):
+        if text is None and string is not None:
+            text = string
+
+        if isinstance(unique_id, (list, tuple)):
+            unique_id = unique_id[0] if unique_id else None
+        key = str(unique_id) if unique_id is not None else "default"
+
+        if isinstance(text, (list, tuple)):
+            text = "\n".join(str(item) for item in text if item is not None)
+
+        is_empty = text is None or (isinstance(text, str) and text.strip() == "")
+        if not is_empty:
+            cached = str(text)
+            _STRING_CACHE[key] = cached
+        else:
+            cached = _STRING_CACHE.get(key, "")
+
+        return {"ui": {"text": (cached,)}, "result": (cached,)}
+
+
 WLR_LORA_RX = re.compile(r"<wlr:([^:<>]*):([^:<>]*):([^:<>]*):([^:<>]*)>")
 WLR_CLEAN_RX = re.compile(r"<wlr:[^<>]*>[ \t]*[,，]?[ \t]*")
 LORA_EXT_RX = re.compile(r"\.(?:safetensors|ckpt|pt2|pt|bin|pth|pkl|sft)$", re.IGNORECASE)
@@ -1433,6 +1484,7 @@ NODE_CLASS_MAPPINGS = {
     "LoadFileFromPath": LoadFileFromPath,
     "LoadFolderTxtFiles": LoadFolderTxtFiles,
     "TagDictReplace": TagDictReplace,
+    "StringCache": StringCache,
     "DynamicLoraWL": DynamicLoraWL,
 }
 
@@ -1448,5 +1500,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "LoadFileFromPath": "Load File From Path",
     "LoadFolderTxtFiles": "Load Folder TXT (Merge)",
     "TagDictReplace": "Tag Dictionary Replace",
+    "StringCache": "String Cache",
     "DynamicLoraWL": "Dynamic LoRA (wlr)",
 }

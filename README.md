@@ -38,6 +38,7 @@ git clone https://github.com/ABCwewe/ComfyUI_ABCNodes.git
 | 节点 | 显示名 | 功能 |
 |---|---|---|
 | TagDictReplace | Tag Dictionary Replace | 按 `键=值` 字典替换文本，最长键优先、迭代展开，保护 `<wlr:...>` 标记 |
+| StringCache | String Cache | 字符串缓存：非空输入覆盖缓存并原样预览/输出，输入为空或未连接时预览/输出缓存值 |
 
 ### ABC/lora
 
@@ -108,6 +109,20 @@ git clone https://github.com/ABCwewe/ComfyUI_ABCNodes.git
 - 替换结果继续参与匹配，直到某一轮没有任何命中，支持 `娅娅→达妮娅→完整 tag` 这类别名链
 - 扫描时整段跳过 `<wlr:...>`，LoRA 路径中的角色名不会被二次替换
 - 循环（`A=B,B=A`）或无限增长（`a→aa`）时打印警告并返回当前结果；最大 100 轮、结果上限 1 MiB
+
+### String Cache
+
+字符串缓存节点：一个输入一个输出。参考 ComfyUI 自带的 PreviewAny 节点，在节点上提供只读文本预览框（支持 Plain text / Markdown 模式）。
+
+- **输入输出**：左侧一个输入接口 `text`（`STRING`，可选连接），右侧一个输出接口 `text`（`STRING`）。
+- **缓存逻辑**：
+  - 第一次输入非空字符串后，将字符串缓存到节点中并输出。
+  - 下一次输入为空（未连接、传入空字符串或纯空白）时，自动输出缓存值。
+  - 下一次输入为非空时，将缓存替换为新输入的字符串并输出。
+  - 首次运行且无输入时，输出空字符串。
+- **文本预览框**：参考 ComfyUI 原生 PreviewAny 控件实现，支持实时展示当前输出/缓存的字符串，并提供纯文本/Markdown 渲染切换。
+- **缓存范围与生命周期**：按节点实例（unique_id）隔离保存在内存中，重启 ComfyUI 后清空。
+- **输出节点机制**：支持作为终端节点（`OUTPUT_NODE`）独立触发执行，并在每次运行均可刷新前端预览。
 
 ### Dynamic LoRA (wlr)
 
